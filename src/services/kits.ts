@@ -31,6 +31,8 @@ export interface KitDetail {
   documentos: DocumentoAPI[]
   // Só vem na resposta se o usuário tiver a capacidade "kits.honorarios_iniciais".
   honorarios_iniciais?: number | string | null
+  // Kit previdenciário: completa "ingressar com ..." na procuração.
+  tipo_acao_previdenciaria?: string
   zapsign_doc_token: string | null
   zapsign_sign_url: string | null
   zapsign_status: string | null

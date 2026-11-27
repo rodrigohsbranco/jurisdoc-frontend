@@ -82,6 +82,9 @@ const { can, canStrict } = usePermissions()
 const podeHonorarios = computed(() => canStrict('kits.honorarios_iniciais'))
 const honorariosIniciais = ref('')  // string mascarada (R$)
 
+// Kit previdenciário: o que a procuração autoriza a ajuizar ("ingressar com ...").
+const tipoAcaoPrevidenciaria = ref('')
+
 // Bancos e tarifas dinâmicos (do banco de dados)
 const bancosOptions = ref<string[]>([])
 const tarifasOptions = ref<string[]>([])
@@ -1382,6 +1385,12 @@ async function salvarAdvogadosESeguir () {
     if (podeHonorarios.value) {
       await updateKit(kitId.value, { honorarios_iniciais: parseCurrency(honorariosIniciais.value) })
     }
+    if (tipoKit.value === 'previdenciario') {
+      // O backend normaliza (espaços, pontuação final); usa o valor salvo
+      // para a pré-visualização sair igual ao PDF gerado no servidor.
+      const salvo = await updateKit(kitId.value, { tipo_acao_previdenciaria: tipoAcaoPrevidenciaria.value })
+      tipoAcaoPrevidenciaria.value = salvo.tipo_acao_previdenciaria ?? ''
+    }
     if (advogadosWarnings.value.length === 0) {
       showSuccess('Procuradores salvos.')
     }
@@ -1715,7 +1724,7 @@ async function montarContexto (): Promise<Record<string, any>> {
     return juntar(partes)
   })()
 
-  return {
+  const ctx: Record<string, any> = {
     nome_cliente: c.nome.toUpperCase(),
     nacionalidade,
     data_nascimento: c.dataNascimento ? new Date(c.dataNascimento + 'T12:00:00').toLocaleDateString('pt-BR') : '',
@@ -1772,6 +1781,58 @@ async function montarContexto (): Promise<Record<string, any>> {
     honorarios_iniciais: montarTextoHonorarios(),
     // "pelos" (minúsculo) quando há cláusula de honorários; "Pelos" quando não há.
     honorarios_pelos: temHonorariosIniciais() ? 'Também pelos' : 'Pelos',
+  }
+  return { ...ctx, ...montarContextoPrevidenciario(ctx) }
+}
+
+// Contrato previdenciário: telefone ausente vira linha para preencher à mão.
+const TELEFONE_EM_BRANCO = '______________________________'
+
+/**
+ * Variáveis dos modelos do kit previdenciário, nomeadas pela parte de cada documento.
+ * Espelha _contexto_previdenciario() em kits/services_documentos.py — mudou aqui, mude lá.
+ * Contratante, outorgante e declarante da hipossuficiência são o próprio cliente.
+ * Na declaração de domicílio, o declarante 1 é o titular do comprovante (sem
+ * nacionalidade no cadastro — o trecho sai omitido) e o declarante 2 é o cliente.
+ * As irmãs `_v` são geradas pelo backend no render.
+ */
+function montarContextoPrevidenciario (ctx: Record<string, any>): Record<string, any> {
+  const { nome_cliente: nome, nacionalidade, cpf_cliente: cpf, data_nascimento: dataNasc, endereco, local_data: localData } = ctx
+  const telefones = cad.value.telefones.map(t => (t.numero || '').trim()).filter(Boolean)
+  return {
+    // Contrato
+    nome_contratante: nome,
+    nacionalidade_contratante: nacionalidade,
+    data_nascimento_contratante: dataNasc,
+    cpf_contratante: cpf,
+    endereco_contratante: endereco,
+    telefone1: telefones[0] || TELEFONE_EM_BRANCO,
+    telefone2: telefones[1] || TELEFONE_EM_BRANCO,
+    local_data_adv_contratantes: localData,
+    // Procuração
+    nome_outorgante: nome,
+    nacionalidade_outorgante: nacionalidade,
+    data_nascimento_outorgante: dataNasc,
+    cpf_outorgante: cpf,
+    endereco_outorgante: endereco,
+    tipo_de_acao: tipoAcaoPrevidenciaria.value.trim(),
+    local_data_outorgante: localData,
+    // Declaração de hipossuficiência
+    nome_declarante_hipossuficiencia: nome,
+    nacionalidade_declarante_hipo: nacionalidade,
+    data_nascimento_declarante_hipo: dataNasc,
+    cpf_declarante_hipo: cpf,
+    endereco_declarante_hipo: endereco,
+    local_data_declarante_hipossuficiencia: localData,
+    // Declaração de domicílio
+    nome_declarante_domicilio1: ctx.responsavel_imovel_nome || '',
+    nacionalidade_declarante_domicilio1: '',
+    cpf_declarante_domicilio1: ctx.responsavel_imovel_cpf || '',
+    nome_declarante_domicilio2: nome,
+    nacionalidade_declarante_domicilio2: nacionalidade,
+    cpf_declarante_domicilio2: cpf,
+    endereco_declarante_domicilio: endereco,
+    local_data_declarante_domicilio: localData,
   }
 }
 
@@ -2494,6 +2555,7 @@ onMounted(async () => {
   if (podeHonorarios.value) {
     honorariosIniciais.value = formatCurrency(kit.honorarios_iniciais ?? '')
   }
+  tipoAcaoPrevidenciaria.value = kit.tipo_acao_previdenciaria ?? ''
 
   tipoKit.value = kit.tipo || 'bancario'
   clienteId.value = kit.cliente
@@ -3878,6 +3940,30 @@ onMounted(async () => {
                   </div>
                 </div>
               </div>
+
+              <!-- Previdenciário: completa a procuração ("ingressar com ...").
+                   Opcional — vazio, a frase sai do documento. -->
+              <template v-if="tipoKit === 'previdenciario'">
+                <h2 class="section-title mt-8">Procuração</h2>
+                <v-divider class="mb-3" />
+                <v-row dense class="mb-2">
+                  <v-col cols="12" md="8">
+                    <label class="field-label">Tipo de ação</label>
+                    <v-text-field
+                      v-model="tipoAcaoPrevidenciaria"
+                      class="compact-input"
+                      counter="255"
+                      density="compact"
+                      hide-details="auto"
+                      hint="Completa a procuração: &quot;ingressar com ...&quot;. Deixe em branco para omitir."
+                      maxlength="255"
+                      persistent-hint
+                      placeholder="Ex.: pedido de aposentadoria por idade rural"
+                      variant="outlined"
+                    />
+                  </v-col>
+                </v-row>
+              </template>
 
               <!-- Honorários — seção sensível (só visível com a capacidade
                    kits.honorarios_iniciais; admin sem a permissão também não vê). -->
