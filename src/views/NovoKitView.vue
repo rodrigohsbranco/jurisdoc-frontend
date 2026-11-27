@@ -19,7 +19,7 @@ import {
   saveSnapshot as saveAdvogadosSnapshot,
 } from '@/services/kitAdvogados'
 import draggable from 'vuedraggable'
-import api from '@/services/api'
+import api, { DOC_REQUEST_TIMEOUT, extractBlobErrorDetail } from '@/services/api'
 import { useSnackbar } from '@/composables/useSnackbar'
 import { usePermissions } from '@/composables/usePermissions'
 import { useCpf } from '@/composables/useCpf'
@@ -32,7 +32,9 @@ import {
   TIPOS_ACAO,
   TIPOS_COM_CONTRATO,
   TIPOS_KIT,
+  ESTEIRA_MAP,
   UF_LIST,
+  VIAS_ASSINATURA,
   emptyAcao,
   emptyCadastro,
   emptyTelefone,
@@ -41,7 +43,9 @@ import {
   type KitCadastro,
   type KitEtapa,
   type KitTipo,
+  type KitEsteiraStatus,
   type TipoAcao,
+  type ViaAssinatura,
 } from '@/types/kits'
 
 const etapaAtual = ref<KitEtapa>('cliente')
@@ -72,6 +76,17 @@ const zapsignDocumentos = ref<ZapSignDocInfo[]>([])
 const zapsignCopied = ref(false)
 const zapsignVerificandoStatus = ref(false)
 const documentosAssinados = ref<DocumentoAPI[]>([])
+
+// ── Funil de assinatura ──
+// A via é persistida no kit: o operador pode sair da tela e voltar sem perder a
+// escolha, e é ela que faz o backend exigir a digitalização antes de assinar.
+const viaAssinatura = ref<ViaAssinatura>('')
+const statusEsteira = ref<KitEsteiraStatus>('em_producao')
+const viaSalvando = ref(false)
+const docPresencialFiles = ref<File[]>([])
+const docsPresenciais = ref<DocumentoAPI[]>([])
+const uploadPresencialLoading = ref(false)
+
 const clienteId = ref<number | null>(null)
 const acoesExistentes = ref<AcaoAPI[]>([])
 const clientesStore = useClientesStore()
@@ -1223,6 +1238,21 @@ const pdfBlobs = ref<Record<string, Blob>>({})
 const docxBlobs = ref<Record<string, Blob>>({})
 const pdfBlobUrls = ref<Record<string, string>>({})
 const procuracaoActionDocxBlobs = ref<Blob[] | null>(null)
+// Pré-visualização da procuração mostra UMA ação por vez. Renderizar as N de
+// uma vez custa ~12MB e ~1s por ação (fontes embutidas no template), o que em
+// kits grandes travava a aba inteira. O PDF com todas continua disponível no
+// botão de download, gerado sob demanda.
+const procuracaoIndex = ref(0)
+const procuracaoPdfCompleto = ref<Blob | null>(null)
+const mostraSeletorProcuracao = computed(() =>
+  tipoKit.value !== 'previdenciario' && acoes.value.length > 1,
+)
+const procuracaoOpcoes = computed(() => acoes.value.map((acao, i) => {
+  const banco = (acao.nomeBanco === 'Outro' ? acao.bancoOutro : acao.nomeBanco) || 'Sem banco'
+  const tipo = TIPOS_ACAO.find(t => t.value === acao.tipoAcao)?.label || acao.tipoAcao
+  const contrato = acao.numeroContrato ? ` — contrato ${acao.numeroContrato}` : ''
+  return { value: i, title: `${i + 1}. ${banco}${contrato}`, subtitle: tipo }
+}))
 const docLoading = ref<Record<string, boolean>>({})
 const iframeLoading = ref<Record<string, boolean>>({})
 const docErrors = ref<Record<string, string>>({})
@@ -1905,7 +1935,7 @@ async function fetchDocBlob (templateId: number, key: string) {
   // Procuração bancária tem lógica especial: uma página por ação
   // Procuração previdenciária é documento único (sem ações)
   if (key === 'procuracao' && tipoKit.value !== 'previdenciario') {
-    await fetchProcuracaoMultipla()
+    await fetchProcuracaoPreview()
     return
   }
 
@@ -2052,6 +2082,21 @@ async function downloadDoc (key: string) {
 }
 
 async function downloadPdf (key: string) {
+  // A aba mostra uma procuração por vez; o download traz o kit com todas.
+  if (key === 'procuracao' && tipoKit.value !== 'previdenciario') {
+    pdfLoading.value[key] = true
+    try {
+      const completo = await ensureProcuracaoPdfCompleto()
+      if (completo) triggerBlobDownload(completo, `${baseNomeDownloadDoc(key)}.pdf`)
+    } catch (e: any) {
+      console.error('Erro ao baixar as procurações:', e)
+      showError(await extractBlobErrorDetail(e))
+    } finally {
+      pdfLoading.value[key] = false
+    }
+    return
+  }
+
   const blob = pdfBlobs.value[key]
   if (!blob) return
   triggerBlobDownload(blob, `${baseNomeDownloadDoc(key)}.pdf`)
@@ -2135,7 +2180,7 @@ async function downloadAllPdf () {
     const { data } = await api.post('/api/templates/compose-to-pdf/', fd, {
       responseType: 'blob',
       headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 120000,
+      timeout: DOC_REQUEST_TIMEOUT,
     })
 
     triggerBlobDownload(data as Blob, `${baseNomeKitCompleto()}.pdf`)
@@ -2261,69 +2306,102 @@ async function montarContextoProcuracao (acao: KitAcao): Promise<Record<string, 
   }
 }
 
-async function fetchProcuracaoMultipla () {
+/** Pré-visualização: renderiza apenas a ação atualmente selecionada. */
+async function fetchProcuracaoPreview () {
   const key = 'procuracao'
   if (!procuracaoTemplateId.value) {
     docErrors.value[key] = '__NOT_FOUND__'
     return
   }
+  if (acoes.value.length === 0) return
+
+  if (procuracaoIndex.value > acoes.value.length - 1) procuracaoIndex.value = 0
+
   docLoading.value[key] = true
   docErrors.value[key] = ''
-  // Invalida caches do .docx — o preview foi regerado
+  // O preview mudou de ação: os caches do documento completo não valem mais
   delete docxBlobs.value[key]
   procuracaoActionDocxBlobs.value = null
+  procuracaoPdfCompleto.value = null
 
   try {
-    // Caminho rápido: 1 ação -> render-pdf direto. skipPageNumbering: cada
-    // procuração é um documento autônomo, "Página X de Y" não faz sentido.
-    if (acoes.value.length === 1) {
-      const ctx = await montarContextoProcuracao(acoes.value[0])
-      const result = await templatesStore.renderPdf(procuracaoTemplateId.value, {
-        context: ctx,
-        filename: baseNomeDownloadDoc('procuracao'),
-        skipPageNumbering: true,
-      })
-      pdfBlobs.value[key] = result.blob
-      // Não cacheia o .docx por ação aqui; downloadDoc o gerará sob demanda.
-      procuracaoActionDocxBlobs.value = null
-      return
-    }
-
-    // N ações: renderiza .docx por ação (cacheado para reuso no Word) e
-    // envia tudo para compose-to-pdf, que devolve o PDF combinado.
-    const actionBlobs: Blob[] = []
-    for (const acao of acoes.value) {
-      const ctx = await montarContextoProcuracao(acao)
-      const result = await templatesStore.render(procuracaoTemplateId.value, {
-        context: ctx,
-        filename: baseNomeDownloadDoc('procuracao'),
-        skipPageNumbering: true,
-      })
-      actionBlobs.push(result.blob)
-    }
-    procuracaoActionDocxBlobs.value = actionBlobs
-
-    const fd = new FormData()
-    actionBlobs.forEach((b, i) => fd.append('files', b, `proc_${i}.docx`))
-    fd.append('filename', baseNomeDownloadDoc('procuracao'))
-    fd.append('skip_page_numbering', 'true')
-    const { data } = await api.post('/api/templates/compose-to-pdf/', fd, {
-      responseType: 'blob',
-      headers: { 'Content-Type': 'multipart/form-data' },
-      timeout: 120000,
+    // skipPageNumbering: cada procuração é um documento autônomo,
+    // "Página X de Y" não faz sentido.
+    const ctx = await montarContextoProcuracao(acoes.value[procuracaoIndex.value])
+    const result = await templatesStore.renderPdf(procuracaoTemplateId.value, {
+      context: ctx,
+      filename: baseNomeDownloadDoc('procuracao'),
+      skipPageNumbering: true,
     })
-    pdfBlobs.value[key] = data as Blob
+    pdfBlobs.value[key] = result.blob
   } catch (e: any) {
-    console.error('Erro ao gerar procurações:', e)
+    console.error('Erro ao gerar procuração:', e)
     if (e?.response?.status === 404) {
       docErrors.value[key] = '__NOT_FOUND__'
     } else {
-      const msg = e?.response?.data?.detail || e?.message || 'Erro desconhecido'
-      docErrors.value[key] = `Não foi possível gerar as procurações: ${msg}`
+      const msg = await extractBlobErrorDetail(e)
+      docErrors.value[key] = `Não foi possível gerar a procuração: ${msg}`
     }
   } finally {
     docLoading.value[key] = false
   }
+}
+
+/** Navega entre as procurações do kit e re-renderiza o preview. */
+async function irParaProcuracao (indice: number) {
+  const total = acoes.value.length
+  if (total === 0) return
+  const alvo = Math.min(Math.max(indice, 0), total - 1)
+  if (alvo === procuracaoIndex.value && pdfBlobs.value.procuracao) return
+  procuracaoIndex.value = alvo
+  await fetchProcuracaoPreview()
+  await nextTick()
+  await renderBlobToContainer('procuracao')
+}
+
+/**
+ * PDF com TODAS as procurações, para download. Mantém o caminho de sempre
+ * (um .docx por ação, compostos em um único PDF pelo backend) — só deixou de
+ * rodar automaticamente ao abrir a aba.
+ */
+async function ensureProcuracaoPdfCompleto (): Promise<Blob | null> {
+  if (procuracaoPdfCompleto.value) return procuracaoPdfCompleto.value
+  if (!procuracaoTemplateId.value) return null
+
+  if (acoes.value.length === 1) {
+    const ctx = await montarContextoProcuracao(acoes.value[0])
+    const result = await templatesStore.renderPdf(procuracaoTemplateId.value, {
+      context: ctx,
+      filename: baseNomeDownloadDoc('procuracao'),
+      skipPageNumbering: true,
+    })
+    procuracaoPdfCompleto.value = result.blob
+    return result.blob
+  }
+
+  const actionBlobs: Blob[] = []
+  for (const acao of acoes.value) {
+    const ctx = await montarContextoProcuracao(acao)
+    const result = await templatesStore.render(procuracaoTemplateId.value, {
+      context: ctx,
+      filename: baseNomeDownloadDoc('procuracao'),
+      skipPageNumbering: true,
+    })
+    actionBlobs.push(result.blob)
+  }
+  procuracaoActionDocxBlobs.value = actionBlobs
+
+  const fd = new FormData()
+  actionBlobs.forEach((b, i) => fd.append('files', b, `proc_${i}.docx`))
+  fd.append('filename', baseNomeDownloadDoc('procuracao'))
+  fd.append('skip_page_numbering', 'true')
+  const { data } = await api.post('/api/templates/compose-to-pdf/', fd, {
+    responseType: 'blob',
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: DOC_REQUEST_TIMEOUT,
+  })
+  procuracaoPdfCompleto.value = data as Blob
+  return procuracaoPdfCompleto.value
 }
 
 // ── Watchers ──
@@ -2333,6 +2411,13 @@ async function fetchProcuracaoMultipla () {
 // e ~1 core; rodar 5 em paralelo arrisca OOM em VPS pequenos.
 watch(etapaAtual, async (val) => {
   if (val === 'kit-final' && cad.value.nome) {
+    // Cliente analfabeto assina a rogo, presencialmente — a via presencial vem
+    // pré-marcada, mas o operador pode trocar (nem todo presencial é analfabeto,
+    // nem todo analfabeto está sem quem assine digitalmente por ele).
+    if (!viaAssinatura.value && isAnalfabeto.value) {
+      viaAssinatura.value = 'presencial'
+    }
+
     await resolveKitTemplates()
     for (const t of kitTemplatesVisiveis.value) {
       await fetchDocBlob(t.id, t.key)
@@ -2461,12 +2546,90 @@ async function finalizarKit () {
 
 async function marcarAssinado () {
   if (!kitId.value) return
+
+  // O backend recusa mesmo assim; barrar aqui evita a viagem e dá uma mensagem
+  // no lugar certo da tela.
+  if (viaAssinatura.value === 'presencial' && !docsPresenciais.value.length) {
+    showWarning('Anexe o kit assinado digitalizado antes de marcar como assinado.')
+    return
+  }
+
   saving.value = true
   try {
-    await kitsStore.assinar(kitId.value)
+    const kit = await kitsStore.assinar(kitId.value)
     cad.value.status = 'assinado'
+    statusEsteira.value = kit.status_esteira
+    showSuccess('Kit assinado e disponibilizado para a esteira.')
+  } catch (e: any) {
+    showError(friendlyError(e, 'kits', 'update'))
   } finally {
     saving.value = false
+  }
+}
+
+// ── Funil: escolha da via ──
+
+const isPresencial = computed(() => viaAssinatura.value === 'presencial')
+
+async function escolherVia (via: ViaAssinatura) {
+  if (viaAssinatura.value === via || !kitId.value) {
+    viaAssinatura.value = via
+    return
+  }
+  const anterior = viaAssinatura.value
+  viaAssinatura.value = via
+  viaSalvando.value = true
+  try {
+    await kitsStore.definirVia(kitId.value, via)
+  } catch (e: any) {
+    viaAssinatura.value = anterior
+    showError(friendlyError(e, 'kits', 'update'))
+  } finally {
+    viaSalvando.value = false
+  }
+}
+
+/** Separa as digitalizações do restante dos documentos do kit. */
+function sincronizarDocsPresenciais (documentos: DocumentoAPI[]) {
+  docsPresenciais.value = documentos.filter(d => d.tipo === 'assinado_presencial')
+}
+
+function nomeArquivo (caminho: string) {
+  return caminho.split('/').pop() || caminho
+}
+
+async function subirDocsPresenciais () {
+  const arquivos = docPresencialFiles.value
+  if (!arquivos.length || !kitId.value) return
+
+  uploadPresencialLoading.value = true
+  try {
+    const kit = await kitsStore.subirDocumentosAssinados(kitId.value, arquivos)
+    sincronizarDocsPresenciais(kit.documentos || [])
+    docPresencialFiles.value = []
+    showSuccess(
+      arquivos.length === 1
+        ? 'Documento assinado anexado.'
+        : `${arquivos.length} documentos assinados anexados.`,
+    )
+  } catch (e: any) {
+    showError(friendlyError(e, 'kits', 'create'))
+  } finally {
+    uploadPresencialLoading.value = false
+  }
+}
+
+async function removerDocPresencial (documentoId: number) {
+  if (!kitId.value) return
+  uploadPresencialLoading.value = true
+  try {
+    const kit = await kitsStore.removerDocumentoAssinado(kitId.value, documentoId)
+    sincronizarDocsPresenciais(kit.documentos || [])
+    showInfo('Documento assinado removido.')
+  } catch (e: any) {
+    showError(friendlyError(e, 'kits', 'delete'))
+  } finally {
+    uploadPresencialLoading.value = false
   }
 }
 
@@ -2585,8 +2748,17 @@ onMounted(async () => {
   if (kit.status === 'assinado') {
     const signed = (kit.documentos || []).filter(d => d.zapsign_status === 'signed')
     const legacy = (kit.documentos || []).filter(d => d.tipo === 'assinado_zapsign')
-    documentosAssinados.value = signed.length ? signed : legacy
+    const presencial = (kit.documentos || []).filter(d => d.tipo === 'assinado_presencial')
+    documentosAssinados.value = presencial.length
+      ? presencial
+      : (signed.length ? signed : legacy)
   }
+
+  // Funil: via já escolhida antes, ou sugestão pela condição do cliente. A
+  // sugestão não é gravada — só marca a opção; quem confirma é o operador.
+  viaAssinatura.value = kit.via_assinatura || ''
+  statusEsteira.value = kit.status_esteira || 'em_producao'
+  sincronizarDocsPresenciais(kit.documentos || [])
 
   // Preencher ações
   acoesExistentes.value = kit.acoes || []
@@ -4017,9 +4189,19 @@ onMounted(async () => {
                     Baixar tudo (.pdf)
                   </v-btn>
                 </div>
-                <v-chip v-if="cad.status === 'assinado'" color="success" prepend-icon="mdi-check-circle" variant="tonal">
-                  Assinado
-                </v-chip>
+                <div class="d-flex align-center ga-2">
+                  <v-chip v-if="cad.status === 'assinado'" color="success" prepend-icon="mdi-check-circle" variant="tonal">
+                    Assinado
+                  </v-chip>
+                  <v-chip
+                    v-if="cad.status === 'assinado'"
+                    :color="ESTEIRA_MAP[statusEsteira].color"
+                    :prepend-icon="ESTEIRA_MAP[statusEsteira].icon"
+                    variant="tonal"
+                  >
+                    {{ ESTEIRA_MAP[statusEsteira].label }}
+                  </v-chip>
+                </div>
               </div>
               <v-divider class="mb-5" />
 
@@ -4100,6 +4282,40 @@ onMounted(async () => {
                           Atualizar
                         </v-btn>
                       </div>
+                      <!-- Procurações: uma por vez. O PDF com todas sai pelo botão .pdf -->
+                      <div
+                        v-if="t.key === 'procuracao' && mostraSeletorProcuracao"
+                        class="d-flex align-center ga-2 mb-3"
+                      >
+                        <v-btn
+                          :disabled="procuracaoIndex === 0 || docLoading[t.key]"
+                          icon="mdi-chevron-left"
+                          size="small"
+                          variant="text"
+                          @click="irParaProcuracao(procuracaoIndex - 1)"
+                        />
+                        <v-select
+                          density="compact"
+                          hide-details
+                          item-title="title"
+                          item-value="value"
+                          :items="procuracaoOpcoes"
+                          :loading="docLoading[t.key]"
+                          :model-value="procuracaoIndex"
+                          variant="outlined"
+                          @update:model-value="irParaProcuracao($event)"
+                        />
+                        <v-btn
+                          :disabled="procuracaoIndex >= acoes.length - 1 || docLoading[t.key]"
+                          icon="mdi-chevron-right"
+                          size="small"
+                          variant="text"
+                          @click="irParaProcuracao(procuracaoIndex + 1)"
+                        />
+                        <span class="text-caption text-medium-emphasis text-no-wrap">
+                          {{ procuracaoIndex + 1 }} de {{ acoes.length }}
+                        </span>
+                      </div>
                       <div class="docx-container-wrapper">
                         <div :ref="(el: any) => { docxContainers[t.key] = el }" class="docx-container" />
                         <div v-if="iframeLoading[t.key]" class="docx-iframe-loading">
@@ -4144,31 +4360,175 @@ onMounted(async () => {
                 </v-list>
               </div>
 
-              <!-- Botões de assinatura -->
-              <div v-if="cad.status !== 'assinado'" class="d-flex justify-center align-center ga-3 mt-6 flex-wrap">
-                <v-chip
-                  v-if="zapsignStatus === 'pending'"
-                  color="warning"
-                  prepend-icon="mdi-clock-outline"
-                  variant="tonal"
-                >
-                  Aguardando assinatura no ZapSign
-                </v-chip>
+              <!-- Funil de assinatura: escolha da via e o caminho de cada uma -->
+              <div v-if="cad.status !== 'assinado'" class="mt-8">
+                <v-divider class="mb-5" />
+                <h2 class="section-title mb-1">Como este kit será assinado?</h2>
+                <p class="text-body-2 text-medium-emphasis mb-4">
+                  <template v-if="isAnalfabeto">
+                    O cliente está cadastrado como analfabeto — a assinatura é a rogo, presencial.
+                    Você pode trocar se for o caso.
+                  </template>
+                  <template v-else>
+                    Escolha o caminho da assinatura antes de fechar o kit.
+                  </template>
+                </p>
 
-                <v-btn
-                  color="primary"
-                  :disabled="saving"
-                  prepend-icon="mdi-draw"
-                  size="large"
-                  variant="tonal"
-                  @click="abrirDialogZapSign"
-                >
-                  {{ zapsignStatus === 'pending' ? 'Ver links ZapSign' : 'Gerar Assinatura pelo ZapSign' }}
-                </v-btn>
+                <v-row class="mb-2" dense>
+                  <v-col v-for="op in VIAS_ASSINATURA" :key="op.value" cols="12" md="6">
+                    <v-card
+                      :color="viaAssinatura === op.value ? 'primary' : undefined"
+                      :variant="viaAssinatura === op.value ? 'tonal' : 'outlined'"
+                      class="cursor-pointer h-100"
+                      :disabled="viaSalvando"
+                      rounded="lg"
+                      @click="escolherVia(op.value)"
+                    >
+                      <v-card-text class="d-flex align-center ga-3 py-4">
+                        <v-icon :icon="op.icon" size="28" />
+                        <div class="flex-1-1">
+                          <div class="font-weight-medium text-body-1">{{ op.label }}</div>
+                          <div class="text-body-2 text-medium-emphasis">{{ op.desc }}</div>
+                        </div>
+                        <v-icon
+                          :color="viaAssinatura === op.value ? 'primary' : 'default'"
+                          :icon="viaAssinatura === op.value ? 'mdi-radiobox-marked' : 'mdi-radiobox-blank'"
+                        />
+                      </v-card-text>
+                    </v-card>
+                  </v-col>
+                </v-row>
 
-                <v-btn color="success" :disabled="saving" prepend-icon="mdi-pen" size="large" variant="tonal" @click="marcarAssinado">
-                  Marcar como Assinado
-                </v-btn>
+                <!-- Via digital -->
+                <div v-if="viaAssinatura === 'zapsign'" class="d-flex justify-center align-center ga-3 mt-4 flex-wrap">
+                  <v-chip
+                    v-if="zapsignStatus === 'pending'"
+                    color="warning"
+                    prepend-icon="mdi-clock-outline"
+                    variant="tonal"
+                  >
+                    Aguardando assinatura no ZapSign
+                  </v-chip>
+
+                  <v-btn
+                    color="primary"
+                    :disabled="saving"
+                    prepend-icon="mdi-draw"
+                    size="large"
+                    variant="tonal"
+                    @click="abrirDialogZapSign"
+                  >
+                    {{ zapsignStatus === 'pending' ? 'Ver links ZapSign' : 'Gerar Assinatura pelo ZapSign' }}
+                  </v-btn>
+                </div>
+
+                <!-- Via presencial -->
+                <div v-else-if="viaAssinatura === 'presencial'" class="mt-4">
+                  <v-alert class="mb-4" icon="mdi-printer-outline" type="info" variant="tonal">
+                    <div class="text-body-2">
+                      Baixe o kit acima, imprima e colha a assinatura.
+                      <template v-if="isAnalfabeto">
+                        A assinatura é a rogo — o rogado e as testemunhas já constam nos documentos.
+                      </template>
+                      Depois digitalize as peças e anexe aqui — pode enviar vários arquivos,
+                      de uma vez ou aos poucos.
+                    </div>
+                  </v-alert>
+
+                  <!-- Já anexados -->
+                  <v-list
+                    v-if="docsPresenciais.length"
+                    border
+                    class="mb-4"
+                    density="compact"
+                    lines="two"
+                    rounded="lg"
+                  >
+                    <v-list-subheader>
+                      {{ docsPresenciais.length }}
+                      {{ docsPresenciais.length === 1 ? 'documento anexado' : 'documentos anexados' }}
+                    </v-list-subheader>
+                    <v-list-item
+                      v-for="doc in docsPresenciais"
+                      :key="doc.id"
+                      prepend-icon="mdi-file-check-outline"
+                      :title="nomeArquivo(doc.arquivo)"
+                    >
+                      <v-list-item-subtitle>
+                        Anexado em {{ new Date(doc.gerado_em).toLocaleString('pt-BR') }}
+                      </v-list-item-subtitle>
+                      <template #append>
+                        <div class="d-flex ga-2">
+                          <v-btn
+                            color="primary"
+                            density="compact"
+                            :href="doc.arquivo"
+                            prepend-icon="mdi-open-in-new"
+                            size="small"
+                            target="_blank"
+                            variant="tonal"
+                          >
+                            Ver
+                          </v-btn>
+                          <v-btn
+                            color="error"
+                            density="compact"
+                            icon="mdi-delete-outline"
+                            :loading="uploadPresencialLoading"
+                            size="small"
+                            variant="text"
+                            @click="removerDocPresencial(doc.id)"
+                          />
+                        </div>
+                      </template>
+                    </v-list-item>
+                  </v-list>
+
+                  <!-- Anexar mais -->
+                  <div class="d-flex align-start ga-3 flex-wrap">
+                    <v-file-input
+                      v-model="docPresencialFiles"
+                      accept="application/pdf,image/*"
+                      chips
+                      class="flex-1-1"
+                      clearable
+                      counter
+                      density="compact"
+                      hide-details
+                      :label="docsPresenciais.length ? 'Anexar mais documentos' : 'Kit assinado digitalizado'"
+                      multiple
+                      prepend-icon=""
+                      prepend-inner-icon="mdi-paperclip"
+                      show-size
+                      variant="outlined"
+                    />
+                    <v-btn
+                      color="primary"
+                      :disabled="!docPresencialFiles.length"
+                      :loading="uploadPresencialLoading"
+                      prepend-icon="mdi-upload"
+                      size="large"
+                      variant="tonal"
+                      @click="subirDocsPresenciais"
+                    >
+                      Anexar
+                    </v-btn>
+                  </div>
+                </div>
+
+                <!-- Fecho: comum às duas vias -->
+                <div v-if="viaAssinatura" class="d-flex justify-center mt-6">
+                  <v-btn
+                    color="success"
+                    :disabled="saving || (isPresencial && !docsPresenciais.length)"
+                    prepend-icon="mdi-pen"
+                    size="large"
+                    variant="tonal"
+                    @click="marcarAssinado"
+                  >
+                    Marcar como Assinado
+                  </v-btn>
+                </div>
               </div>
 
               <!-- Dialog ZapSign: 2 passos (configurar → links) -->
