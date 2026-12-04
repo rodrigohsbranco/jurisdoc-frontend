@@ -98,7 +98,21 @@ const podeHonorarios = computed(() => canStrict('kits.honorarios_iniciais'))
 const honorariosIniciais = ref('')  // string mascarada (R$)
 
 // Kit previdenciário: o que a procuração autoriza a ajuizar ("ingressar com ...").
+// Obrigatório no JurisDoc (pedido do escritório, 2026-12-04).
 const tipoAcaoPrevidenciaria = ref('')
+const tipoAcaoPrevidenciariaErro = ref('')
+
+/** Exige letra ou número: o backend remove pontuação final, então "..." viraria vazio. */
+function validarTipoAcaoPrevidenciaria (): boolean {
+  const valido = /[\p{L}\p{N}]/u.test(tipoAcaoPrevidenciaria.value)
+  tipoAcaoPrevidenciariaErro.value = valido ? '' : 'Campo obrigatório para kit previdenciário'
+  return valido
+}
+
+// Depois de um erro, revalida a cada digitação para a mensagem sumir ao corrigir.
+watch(tipoAcaoPrevidenciaria, () => {
+  if (tipoAcaoPrevidenciariaErro.value) validarTipoAcaoPrevidenciaria()
+})
 
 // Bancos e tarifas dinâmicos (do banco de dados)
 const bancosOptions = ref<string[]>([])
@@ -1402,6 +1416,11 @@ function onAdvDragEnd () {
 async function salvarAdvogadosESeguir () {
   if (!kitId.value) {
     showError('Salve o cliente primeiro para definir os procuradores.')
+    return
+  }
+  // Valida antes de salvar qualquer coisa: o operador corrige e avança de novo.
+  if (tipoKit.value === 'previdenciario' && !validarTipoAcaoPrevidenciaria()) {
+    showError('Informe o tipo de ação da procuração.')
     return
   }
   advogadosSavingNext.value = true
@@ -4114,23 +4133,24 @@ onMounted(async () => {
               </div>
 
               <!-- Previdenciário: completa a procuração ("ingressar com ...").
-                   Opcional — vazio, a frase sai do documento. -->
+                   Obrigatório no JurisDoc — validado em salvarAdvogadosESeguir(). -->
               <template v-if="tipoKit === 'previdenciario'">
                 <h2 class="section-title mt-8">Procuração</h2>
                 <v-divider class="mb-3" />
                 <v-row dense class="mb-2">
                   <v-col cols="12" md="8">
-                    <label class="field-label">Tipo de ação</label>
+                    <label class="field-label">Tipo de ação *</label>
                     <v-text-field
                       v-model="tipoAcaoPrevidenciaria"
                       class="compact-input"
                       counter="255"
                       density="compact"
+                      :error-messages="tipoAcaoPrevidenciariaErro"
                       hide-details="auto"
-                      hint="Completa a procuração: &quot;ingressar com ...&quot;. Deixe em branco para omitir."
+                      hint="Só o nome do benefício. Entra na procuração (&quot;ingressar com ...&quot;) e no contrato (cláusula 2.9: &quot;benefício de ...&quot;)."
                       maxlength="255"
                       persistent-hint
-                      placeholder="Ex.: pedido de aposentadoria por idade rural"
+                      placeholder="Ex.: salário-maternidade"
                       variant="outlined"
                     />
                   </v-col>
